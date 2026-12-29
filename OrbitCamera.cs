@@ -41,7 +41,7 @@ public sealed class OrbitCamera
         return view * projection;
     }
 
-    public void orbit(double deltaX, double deltaY)
+    public void Orbit(double deltaX, double deltaY)
     {
         Yaw -= (float)deltaX*0.01f;
 

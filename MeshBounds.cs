@@ -56,6 +56,5 @@ public sealed class MeshBounds
 
         return new MeshBounds(min, max);
     }
-
     
 }

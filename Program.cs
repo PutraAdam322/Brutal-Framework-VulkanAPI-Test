@@ -1,63 +1,88 @@
 ﻿using Brutal.GlfwApi;
 using Brutal.Numerics;
+using Brutal.NativeFileDialogApi;
 using System.Diagnostics;
 
-if (!Glfw.Init())
-    throw new Exception("Failed to initialize GLFW");
+if (!Glfw.Init()) throw new Exception("Failed to initialize GLFW");
 
 try
 {
-    if (!Glfw.VulkanSupported())
-        throw new Exception("Vulkan is not available");
+    if (!Glfw.VulkanSupported()) throw new Exception("Vulkan is not available");
 
     Glfw.WindowHint(
         GlfwWindowHint.ClientApi,
         Glfw.Constants.GLFW_NO_API
     );
 
-    using var window = Glfw.CreateWindow(
-        new GlfwWindow.CreateInfo
+    NativeFileDialog.Initialize();
+    
+    try
+    {
+
+        using var window = Glfw.CreateWindow(
+            new GlfwWindow.CreateInfo
+            {
+                Title = "BRUTAL Vulkan Triangle",
+                Size = new int2(1280, 720)
+            }
+        );
+
+        var mesh = MeshImport.OpenDialogAndLoad();
+
+        if (mesh is null)
         {
-            Title = "BRUTAL Vulkan Triangle",
-            Size = new int2(1280, 720)
+            return;
         }
-    );
 
-    var mesh = MeshImport.OpenDialogAndLoad();
+        // Initialize Vulkan using our renderer.
+        using var renderer = new VulkanRenderer(window, mesh);
 
-    if (mesh is null)
+        var bounds = MeshBounds.Calculate(mesh);
+
+        Console.WriteLine("Application is running.");
+
+        var camera = new OrbitCamera();
+        //var stopwatch = Stopwatch.StartNew();
+
+        float aspectRatio = (float)renderer.Width/renderer.Height;
+
+        camera.Frame(bounds, aspectRatio);
+
+        var controller = new CameraController(window, camera, bounds);
+
+        Console.WriteLine("Controls:");
+        Console.WriteLine("Left drag: Orbit");
+        Console.WriteLine("Right drag: Pan");
+        Console.WriteLine("Scroll: Zoom");
+        Console.WriteLine("F: Frame model");
+        Console.WriteLine("Esc: Exit");
+
+        while (!window.ShouldClose)
+        {
+            Glfw.PollEvents();
+
+            if (window.ShouldClose) break;
+
+            var framebufferSize = window.FramebufferSize;
+
+            if (framebufferSize.X == 0 || framebufferSize.Y == 0)
+            {
+                System.Threading.Thread.Sleep(16);
+                continue;
+            }
+
+            aspectRatio = (float)renderer.Width/renderer.Height;
+
+            controller.Update(aspectRatio);
+
+            var mvp = camera.ViewProjection(aspectRatio);
+
+            renderer.DrawFrame(mvp);
+        }
+    } finally
     {
-        return;
+        NativeFileDialog.Shutdown();
     }
-
-    // Initialize Vulkan using our renderer.
-    using var renderer = new VulkanRenderer(window, mesh);
-
-    Console.WriteLine("Application is running.");
-
-    var camera = new OrbitCamera();
-    var stopwatch = Stopwatch.StartNew();
-
-    while (!window.ShouldClose)
-    {
-        Glfw.PollEvents();
-
-        // Time elapsed since application startup.
-        float elapsedSeconds =
-            (float)stopwatch.Elapsed.TotalSeconds;
-
-        // Orbit camera around the cube.
-        camera.Yaw =
-            elapsedSeconds * 0.5f;
-
-        float aspectRatio = (float)renderer.Width / renderer.Height;
-
-        var mvp = camera.ViewProjection(aspectRatio);
-
-
-        renderer.DrawFrame(mvp);
-    }
-    // Resource cleanup will be added below.
 }
 finally
 {

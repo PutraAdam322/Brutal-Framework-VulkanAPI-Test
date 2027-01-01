@@ -5,7 +5,7 @@ public sealed class CameraController
 {
     private readonly GlfwWindow _window;
     private readonly OrbitCamera _camera;
-    private readonly MeshBounds _bounds;
+    private MeshBounds _bounds;
 
     private bool _orbiting;
     private bool _panning;
@@ -31,6 +31,18 @@ public sealed class CameraController
     {
         HandleKeyboard(aspectRatio);
         HandleMouse();
+    }
+
+    public void SetMeshBounds(MeshBounds bounds, float aspectRatio)
+    {
+        _bounds = bounds;
+
+        // Automatically frame the new model.
+        _camera.Frame(bounds, aspectRatio);
+
+        _lastCursor = _window.CursorPos;
+        _orbiting = false;
+        _panning = false;
     }
 
     private void HandleKeyboard(float aspectRatio)

@@ -7,6 +7,7 @@ using Brutal.Pointers.Extensions;
 using Brutal.Strings;
 using Brutal.VulkanApi;
 using Brutal.VulkanApi.Abstractions;
+using Brutal.Memory;
 
 
 public sealed unsafe class VulkanRenderer : IDisposable
@@ -22,6 +23,8 @@ public sealed unsafe class VulkanRenderer : IDisposable
 
     private VkImage[] _swapchainImages = [];
     private VkImageView[] _swapchainImageViews = [];
+
+    private VkSemaphore[] _renderFinishedSemaphore = [];
 
     public int Width => (int)_swapchainExtent.Width;
     public int Height => (int)_swapchainExtent.Height;
@@ -49,13 +52,17 @@ public sealed unsafe class VulkanRenderer : IDisposable
     private readonly PhysicalDevice _physicalDevice;
     private readonly DeviceEx _device;
     private readonly Queue _graphicsQueue;
-
     private readonly int _queueFamily;
 
     private const int MaxFramesInFlight = 1;
 
     private readonly Frame[] _frames;
     private int _currentFrame;
+
+    private int _lastFramebufferWidth;
+    private int _lastFramebufferHeight;
+
+    private bool _swapchainDirty;
 
     
 private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
@@ -195,17 +202,7 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
             _frames[i] = CreateFrame();
         }
 
-        CreateSwapchain();
-        CreateImageViews();
-
-        _depthFormat = FindDepthFormat();
-        _renderPass = CreateRenderPass();
-
-        CreateFramebuffers();
-
-        CreatePipeline();
-
-        CreateMeshBuffers(mesh);
+        CreateSwapchainResources();
 
         Console.WriteLine(
             "Vulkan initialized successfully!"
@@ -220,7 +217,7 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
         public VkFence Fence;
 
         public VkSemaphore ImageAvailable;
-        public VkSemaphore RenderFinished;
+        //public VkSemaphore RenderFinished;
     }
 
     private Instance CreateInstance()
@@ -352,62 +349,111 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
         return VkPresentModeKHR.FifoKHR;
     }
 
-    private (VkBuffer, VkDeviceMemory) CreateHostVisibleBuffer<T>(
-        T[] data,
-        VkBufferUsageFlags usage
-    )
-    where T : unmanaged
+    private (VkBuffer, VkDeviceMemory) CreateHostVisibleBuffer<T>(T[] data, VkBufferUsageFlags usage) where T : unmanaged
     {
-        // 1. Calculate the required data size.
-        var size = ByteSize.Of<T>(data.Length);
 
-        // 2. Create the buffer resource.
-        var buffer = _device.CreateBuffer(
-            new VkBufferCreateInfo
-            {
-                Size = size,
-                Usage = usage,
-                SharingMode = VkSharingMode.Exclusive
-            },
-            null
-        );
+        VkBuffer buffer = default;
+        VkDeviceMemory memory = default;
 
-        // 3. Query the buffer's memory requirements.
-        var requirements =
-            _device.GetBufferMemoryRequirements(buffer);
+        try
+        {
 
-        // 4. Find compatible, CPU-accessible memory.
-        var memoryType = _physicalDevice.FindMemoryType(
-            (int)requirements.MemoryTypeBits,
+            // 1. Calculate the required data size and create the buffer resource.
+            buffer = _device.CreateBuffer(
+                new VkBufferCreateInfo
+                {
+                    Size = ByteSize.Of<T>(data.Length),
+                    Usage = usage,
+                    SharingMode = VkSharingMode.Exclusive,
+                }, null
+            );
 
-            VkMemoryPropertyFlags.HostVisibleBit |
-            VkMemoryPropertyFlags.HostCoherentBit
-        );
+            // 2. Query the buffer's memory requirements.
+            var requirements = _device.GetBufferMemoryRequirements(buffer);
+            
+            // 3. Find compatible, CPU-accessible memory.
+            var memoryType = _physicalDevice.FindMemoryType((int)requirements.MemoryTypeBits, VkMemoryPropertyFlags.HostVisibleBit | VkMemoryPropertyFlags.HostCoherentBit);
 
-        // 5. Allocate memory.
-        var memory = _device.AllocateMemory(
-            new VkMemoryAllocateInfo
-            {
-                AllocationSize = requirements.Size,
-                MemoryTypeIndex = memoryType
-            },
-            null
-        );
+            // 4. Allocate memory.
+            memory = _device.AllocateMemory(
+                new VkMemoryAllocateInfo
+                {
+                    AllocationSize = requirements.Size,
+                    MemoryTypeIndex = memoryType,
+                }, null
+            );
 
-        // 6. Bind the memory to the buffer.
-        _device.BindBufferMemory(
-            buffer,
-            memory,
-            ByteSize.Zero
-        );
+            // 5. Bind the memory to the buffer.
+            _device.BindBufferMemory(buffer, memory, ByteSize.Zero);
 
-        // 7. Copy the C# array into the mapped memory.
-        _device.WriteMemory(
-            data.AsSpan(),
-            memory
-        );
+            // 6. Write data(vertex/indices) into the mapped memory.
+            _device.WriteMemory(data.AsSpan(), memory);
 
-        return (buffer, memory);
+            return (buffer, memory);
+        }
+        catch
+        {
+            // 7. Release partially created resources
+            DestroyBufferAllocation(buffer, memory);
+            throw;
+        }
+        
+    }
+
+    public void SetMesh(MeshData mesh)
+    {
+        // 1. Validate the new mesh.
+        if (
+            mesh.Vertices.Length == 0 ||
+            mesh.Indices.Length == 0||
+            mesh.Indices.Length % 3 != 0
+        ) throw new ArgumentException("The model contains invalid triangle geometry.");
+
+        foreach (var index in mesh.Indices)
+        {
+            if(index >= (uint)mesh.Vertices.Length) throw  new ArgumentException("The model contains invalid vertex index.");
+        }
+
+        // 2. Create temporary handles for the new mesh.
+        VkBuffer newVertexBuffer = default;
+        VkDeviceMemory newVertexMemory = default;
+
+        VkBuffer newIndexBuffer = default;
+        VkDeviceMemory newIndexMemory = default;
+
+        try
+        {
+            // 3. Upload new vertices
+            (newVertexBuffer, newVertexMemory) = CreateHostVisibleBuffer(mesh.Vertices, VkBufferUsageFlags.VertexBufferBit);
+
+            // 4. Upload new indices
+            (newIndexBuffer, newIndexMemory) = CreateHostVisibleBuffer(mesh.Indices, VkBufferUsageFlags.IndexBufferBit);
+
+            // 5. Make sure the gpu has finished using the existing mesh.
+            _device.WaitIdle();
+        } catch
+        {
+            DestroyBufferAllocation(newVertexBuffer, newVertexMemory);
+            DestroyBufferAllocation(newIndexBuffer, newIndexMemory);
+
+            throw;
+        }
+
+        // 6. Destroy old mesh.
+        DestroyMeshBuffer();
+
+        // 7. Install new mesh.
+        _vertexBuffer = newVertexBuffer;
+        _vertexMemory = newVertexMemory;
+
+        _indexBuffer = newIndexBuffer;
+        _indexMemory = newIndexMemory;
+
+        _indexCount = mesh.Indices.Length;
+
+        Console.WriteLine($"Loaded: {mesh.Name}");
+        Console.WriteLine($"Vertices: {mesh.Vertices.Length}");
+        Console.WriteLine($"Triangles: {mesh.TriangleCount}");
     }
     
     private void CreateMeshBuffers(MeshData mesh)
@@ -473,6 +519,14 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
         );
     }
 
+    private void CreatePresentationSemaphores()
+    {
+        _renderFinishedSemaphore = new VkSemaphore[_swapchainImages.Length];
+
+        for (int i = 0; i < _renderFinishedSemaphore.Length; i++) 
+            _renderFinishedSemaphore[i] = _device.CreateSemaphore(new VkSemaphoreCreateInfo(), null);
+        
+    }
 
     private void CreateSwapchain()
     {
@@ -569,6 +623,57 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
         );
     }
 
+    private void RecreateSwapchain()
+    {
+        Console.WriteLine("Recreating swapchain...");
+
+        // Wait until outstanding GPU work completes
+        _device.WaitIdle();
+
+        DestroySwapchainResources();
+
+        CreateSwapchainResources();
+
+        Console.WriteLine($"New resolution: {Width} x {Height}");
+        }
+
+    private void CreateSwapchainResources()
+    {
+        var size = _window.FramebufferSize;
+
+        // 1. Create swapchain and color image views.
+        CreateSwapchain();
+        CreateImageViews();
+
+        // 2. Select a compatible depth format.
+        _depthFormat = FindDepthFormat();
+
+        // 3. Allocate arrays for depth resources.
+        int imageCount = _swapchainImages.Length;
+
+        _depthImages = new VkImage[imageCount];
+        _depthMemories = new VkDeviceMemory[imageCount];
+        _depthViews = new VkImageView[imageCount];
+
+        // 4. Create render pass.
+        _renderPass = CreateRenderPass();
+
+        // 5. Create framebuffers and depth images.
+        CreateFramebuffers();
+
+        // 6. Create graphic pipeline.
+        CreatePipeline();
+
+        // 7. Create presentation synchronization
+        CreatePresentationSemaphores();
+
+        // 8. Remember the observed framebuffer size.
+        _lastFramebufferWidth = size.X;
+        _lastFramebufferHeight = size.Y;
+
+        _swapchainDirty = false;
+    }
+
     private VkShaderModule CompileShader(string source, ShaderKind kind, string name)
     {
         var compiler = ShaderC.CreateCompiler();
@@ -634,13 +739,6 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
 
     private void CreateFramebuffers()
     {
-        _depthFormat = FindDepthFormat();
-
-        int imageCount = _swapchainImageViews.Length;
-
-        _depthImages = new VkImage[imageCount];
-        _depthMemories = new VkDeviceMemory[imageCount];
-        _depthViews = new VkImageView[imageCount];
 
         _framebuffers = new VkFramebuffer[_swapchainImageViews.Length];
 
@@ -1079,6 +1177,19 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
         );
     }
 
+    public bool PrepareFrame()
+    {
+        var size = _window.FramebufferSize;
+
+        if (size.X == 0 || size.Y ==0) return false;
+
+        bool sizeChanged = size.X != _lastFramebufferWidth || size.Y != _lastFramebufferHeight;
+
+        if (sizeChanged || _swapchainDirty) RecreateSwapchain();
+
+        return true;
+    }
+
     private Frame CreateFrame()
     {
         var pool = _device.CreateCommandPool(
@@ -1115,10 +1226,10 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
                 null
             ),
 
-            RenderFinished = _device.CreateSemaphore(
+            /*RenderFinished = _device.CreateSemaphore(
                 new VkSemaphoreCreateInfo(),
                 null
-            )
+            )*/
         };
     }
 
@@ -1135,7 +1246,6 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
         );
 
         var imageAvailable = frame.ImageAvailable;
-        var renderFinished = frame.RenderFinished;
         var swapchain = _swapchain;
 
         // 2. Acquire an image from the swapchain.
@@ -1149,17 +1259,18 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
 
         if (acquire == VkResult.ErrorOutOfDateKHR)
         {
-            // Resize handling will be added later.
+            _swapchainDirty = true;
             return;
         }
 
-        if (acquire is not VkResult.Success
-            and not VkResult.SuboptimalKHR)
+        if (acquire is not VkResult.Success and not VkResult.SuboptimalKHR)
         {
             throw new Exception(
                 $"Failed to acquire image: {acquire}"
             );
         }
+
+        var renderFinished = _renderFinishedSemaphore[imageIndex];
 
         // 3. Prepare the command buffer for recording.
         _device.ResetFences([frame.Fence]);
@@ -1327,9 +1438,9 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
             );
         }
 
-        // Simplified synchronization for our tutorial.
-        // Wait before reusing the presentation semaphore.
-        _graphicsQueue.WaitIdle();
+        if (present == VkResult.ErrorOutOfDateKHR ||
+            present == VkResult.SuboptimalKHR ||
+            acquire == VkResult.SuboptimalKHR) _swapchainDirty = true;
 
         _currentFrame =
             (_currentFrame + 1) % MaxFramesInFlight;
@@ -1402,6 +1513,14 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
         );
     }
 
+    private void DestroyPresentationSemaphore()
+    {
+        foreach (var semaphore in _renderFinishedSemaphore)
+            if(!semaphore.IsNull()) _device.DestroySemaphore(semaphore, null);
+        
+        _renderFinishedSemaphore = [];
+    }
+
     private void DestroySwapchain()
     {
         foreach (var imageView in _swapchainImageViews)
@@ -1424,6 +1543,21 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
 
         _swapchain = default;
         _swapchainImages = [];
+    }
+
+    private void DestroySwapchainResources()
+    {
+        DestroyPipeline();
+
+        DestroyFramebuffers(); 
+
+        DestroyDepthResources();
+
+        if(!_renderPass.IsNull()) {_device.DestroyRenderPass(_renderPass, null); _renderPass = default;}
+
+        DestroyPresentationSemaphore();
+
+        DestroySwapchain();
     }
 
     void DestroyPipeline()
@@ -1455,6 +1589,12 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
         _framebuffers = [];
     }
 
+    private void DestroyBufferAllocation(VkBuffer buffer, VkDeviceMemory memory)
+    {
+        if(!buffer.IsNull()) _device.DestroyBuffer(buffer, null);
+        if(!memory.IsNull()) _device.FreeMemory(memory, null);
+    }
+
     private void DestroyDepthResources()
     {
         for (int i = 0; i < _depthViews.Length; i++)
@@ -1482,24 +1622,8 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
 
     private void DestroyMeshBuffer()
     {
-        if (!_vertexBuffer.IsNull())
-        {
-            _device.DestroyBuffer(
-                _vertexBuffer,
-                null
-            );
-
-            _device.FreeMemory(
-                _vertexMemory,
-                null
-            );
-        }
-
-        if (!_indexBuffer.IsNull())
-        {
-            _device.DestroyBuffer(_indexBuffer, null);
-            _device.FreeMemory(_indexMemory, null);
-        }
+        DestroyBufferAllocation(_vertexBuffer, _vertexMemory);
+        DestroyBufferAllocation(_indexBuffer, _indexMemory);
 
         _vertexBuffer = default;
         _vertexMemory = default;
@@ -1516,16 +1640,13 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
         _device.WaitIdle();
 
         DestroyMeshBuffer();
-        DestroyPipeline();
-        DestroyFramebuffers();
-        DestroyDepthResources();
 
         if(!_renderPass.IsNull())
         {
             _device.DestroyRenderPass(_renderPass, null);
         }
 
-        DestroySwapchain();
+        DestroySwapchainResources();
 
         foreach (var frame in _frames)
         {
@@ -1536,11 +1657,6 @@ private static (Vertex[] Vertices, uint[] Indices) CreateCubeMesh()
 
             _device.DestroySemaphore(
                 frame.ImageAvailable,
-                null
-            );
-
-            _device.DestroySemaphore(
-                frame.RenderFinished,
                 null
             );
 

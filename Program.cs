@@ -2,6 +2,7 @@
 using Brutal.Numerics;
 using Brutal.NativeFileDialogApi;
 using System.Diagnostics;
+using Brutal.GltfApi;
 
 if (!Glfw.Init()) throw new Exception("Failed to initialize GLFW");
 
@@ -50,6 +51,8 @@ try
 
         var controller = new CameraController(window, camera, bounds);
 
+        bool tabHeld = false;
+
         Console.WriteLine("Controls:");
         Console.WriteLine("Left drag: Orbit");
         Console.WriteLine("Right drag: Pan");
@@ -63,15 +66,37 @@ try
 
             if (window.ShouldClose) break;
 
-            var framebufferSize = window.FramebufferSize;
-
-            if (framebufferSize.X == 0 || framebufferSize.Y == 0)
-            {
-                System.Threading.Thread.Sleep(16);
-                continue;
-            }
+            if(!renderer.PrepareFrame()) {System.Threading.Thread.Sleep(16); continue;}
 
             aspectRatio = (float)renderer.Width/renderer.Height;
+
+            bool tabPressed = window.GetKey(GlfwKey.Tab) == GlfwKeyAction.Press;
+
+            bool openRequested = tabPressed && !tabHeld;
+
+            tabHeld = tabPressed;
+
+            if(openRequested) try
+                {
+                    // Open the file selection dialog
+                    var newMesh = MeshImport.OpenDialogAndLoad();
+
+                    if(newMesh is not null)
+                    {
+                        // Calculate new bounds before replacing the mesh.
+                        var newBounds = MeshBounds.Calculate(newMesh);
+
+                        renderer.SetMesh(newMesh);
+
+                        controller.SetMeshBounds(newBounds, aspectRatio);
+            
+                    }
+                }
+                catch (Exception ex)
+                {
+                    Console.Error.WriteLine($"Failed to load model: {ex.Message}");
+                    
+                }
 
             controller.Update(aspectRatio);
 
